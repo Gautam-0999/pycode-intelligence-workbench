@@ -93,6 +93,10 @@ class OperationReport:
         self.has_list_copy: bool = False
         self.has_slice_in_loop: bool = False
         self.has_copy_in_loop: bool = False
+        # A slice, concatenation or repetition of a proven built-in
+        # sequence at function scope (issue #342). Each copies elements into
+        # a new sequence, so it costs time linear in the copied size.
+        self.has_sequence_copy: bool = False
         # Slice expressions whose receiver is not established as a built-in
         # list/str/tuple/bytes (issue #181). Their cost is not modelled as
         # the built-in O(k) copy: cost composition reports each one through
@@ -117,6 +121,9 @@ class OperationReport:
 # assigned (issue #181); any other receiver may dispatch to a user-defined
 # ``__getitem__`` whose cost this inventory does not establish.
 BUILTIN_SLICE_RECEIVER_TYPES = frozenset({"list", "str", "tuple", "bytes"})
+# Sequence types whose function-scope slices, concatenation and repetition
+# are charged as copies (issue #342). Strings keep their own cost model.
+SEQUENCE_COPY_TYPES = frozenset({"list", "tuple"})
 
 
 def _declared_class_name(annotation: Optional[ast.AST]) -> Optional[str]:
@@ -434,6 +441,20 @@ def _constant_int_value(node: Optional[ast.AST]) -> Optional[int]:
             return None
         return -value if isinstance(node.op, ast.USub) else value
     return None
+
+
+def _is_empty_sequence_literal(node: ast.AST) -> bool:
+    """A literal that provably yields nothing (``[]``, ``()``, ``[*[]]``): repeating it stays empty."""
+    return isinstance(node, (ast.List, ast.Tuple)) and not _may_yield_items(node)
+
+
+def _is_static_sequence_literal(node: ast.AST) -> bool:
+    """A constant, or a list/tuple literal of constants: copying it is O(1)."""
+    if isinstance(node, ast.Constant):
+        return True
+    if isinstance(node, (ast.List, ast.Tuple)):
+        return all(isinstance(e, ast.Constant) for e in node.elts)
+    return False
 
 
 def _is_constant_bounded_slice(slice_node: ast.Slice) -> bool:
@@ -1655,7 +1676,7 @@ class OperationAnalyzer:
             merged.optimization_hints.extend(part.optimization_hints)
             for flag in ("has_sorting", "has_linear_search_in_loop", "has_quadratic_insert",
                          "has_repeated_sort_in_loop", "has_string_concat_in_loop", "has_list_copy",
-                         "has_slice_in_loop", "has_copy_in_loop"):
+                         "has_slice_in_loop", "has_copy_in_loop", "has_sequence_copy"):
                 if getattr(part, flag):
                     setattr(merged, flag, True)
             if rank.get(part.space_complexity_from_allocations, 0) > rank.get(merged.space_complexity_from_allocations, 0):
@@ -2037,14 +2058,92 @@ class OperationAnalyzer:
             )
             return receiver_type if receiver_type in BUILTIN_SLICE_RECEIVER_TYPES else None
 
+        def record_sequence_copy(node: ast.AST, what: str, lineno: int, allocates: bool = True):
+            """Charge a function-scope copy of a proven built-in sequence (issue #342)."""
+            report.has_sequence_copy = True
+            report.operations.append({
+                "name": "sequence_copy",
+                "cost": "O(n)",
+                "line": lineno,
+                "column": getattr(node, "col_offset", 0) + 1,
+                "in_loop": False,
+                "loop_depth": 0,
+                "basis": f"{what[0].upper() + what[1:]} copies its elements into a new sequence.",
+            })
+            if allocates and report.space_complexity_from_allocations != "O(n²)":
+                report.detected_allocations.append({
+                    "type": "Sequence Copy",
+                    "complexity": "O(n)",
+                    "line": lineno,
+                    "snippet": what,
+                })
+                report.space_complexity_from_allocations = "O(n)"
+                report.space_reasoning.append(
+                    f"The {what} on line {lineno} creates a new sequence proportional to its input, "
+                    "requiring O(n) auxiliary space."
+                )
+
+        def sequence_operator_type(node: ast.BinOp, env_map: Dict[str, str], shadowed: Set[str]) -> Optional[str]:
+            """Built-in sequence type of ``a + b`` / ``a * k`` when it copies input-sized data."""
+            if not isinstance(node.op, (ast.Add, ast.Mult)):
+                return None
+            for child in ast.walk(node):
+                if isinstance(child, ast.Name) and (child.id in shadowed or child.id in untracked_bound_names):
+                    return None
+            result_type = LocalTypeInference.infer_expr_type(node, env_map, shadowed_names | shadowed)
+            if result_type not in SEQUENCE_COPY_TYPES:
+                return None
+            if _classify_iterable_size(node, shadowed_names | shadowed) == "constant":
+                return None
+            if isinstance(node.op, ast.Mult):
+                # ``[0] * n`` is already an allocation; ``[1, 2] * 3`` and
+                # ``"ab" * 2`` copy a fixed amount of data.
+                if _is_nonempty_list_literal(node.left) or _is_nonempty_list_literal(node.right):
+                    return None
+                seq, count = (node.left, node.right) if LocalTypeInference.infer_expr_type(
+                    node.left, env_map, shadowed_names | shadowed) in BUILTIN_SLICE_RECEIVER_TYPES else (node.right, node.left)
+                if _is_empty_sequence_literal(seq):
+                    return None  # [] * n, () * n and "" * n are always empty
+                if _is_static_sequence_literal(seq) and _constant_int_value(count) is not None:
+                    return None
+                return result_type
+            left, right = node.left, node.right
+            if _is_static_sequence_literal(left) and _is_static_sequence_literal(right):
+                return None
+            return result_type
+
         def inspect_node_operations(node: ast.AST, env_map: Dict[str, str]):
             # Nested def/class bodies are deferred: only their definition-time
             # expressions (decorators, defaults, bases) run in this scope.
+            # Sequence copies inside lambdas and comprehensions are left to
+            # the existing deferred/comprehension models (issue #342).
+            nested_ids = {
+                id(inner)
+                for outer in ast.walk(node)
+                if isinstance(outer, (ast.Lambda, ast.GeneratorExp, ast.ListComp, ast.SetComp, ast.DictComp))
+                for inner in ast.walk(outer)
+                if inner is not outer
+            }
             for child in walk([node]):
                 loop_depth = loop_nodes.get(id(child), 0)
                 in_loop = loop_depth > 0
                 lineno = getattr(child, "lineno", 0)
                 column = getattr(child, "col_offset", 0) + 1
+
+                # Concatenation / repetition of a proven built-in sequence
+                # builds a new sequence (issue #342).
+                if isinstance(child, ast.BinOp) and id(child) not in nested_ids:
+                    seq_type = sequence_operator_type(
+                        child,
+                        env_map,
+                        comp_shadow_map.get(id(child), set()) | lambda_shadow_map.get(id(child), set()),
+                    )
+                    if seq_type is not None:
+                        op_word = "concatenation" if isinstance(child.op, ast.Add) else "repetition"
+                        if in_loop:
+                            report.has_copy_in_loop = True
+                        else:
+                            record_sequence_copy(child, f"{seq_type} {op_word}", lineno)
 
                 # Slicing detection: lst[1:], s[:k]. The built-in O(k)
                 # copy model applies only to a receiver established as a
@@ -2073,6 +2172,11 @@ class OperationAnalyzer:
                         })
                         if in_loop:
                             report.has_slice_in_loop = True
+                        elif (id(child) not in nested_ids
+                              and receiver_type in SEQUENCE_COPY_TYPES
+                              and not _is_constant_bounded_slice(child.slice)
+                              and _classify_iterable_size(child, shadowed_names) != "constant"):
+                            record_sequence_copy(child, f"slice of a built-in {receiver_type}", lineno)
                     else:
                         # Custom receiver evidence for cost composition: a
                         # name whose environment entry is a custom class
@@ -2334,6 +2438,16 @@ class OperationAnalyzer:
             if isinstance(stmt, ast.AugAssign):
                 in_loop = id(stmt) in loop_nodes
                 lineno = getattr(stmt, "lineno", 0)
+
+                if not in_loop and isinstance(stmt.op, ast.Add) and isinstance(stmt.target, ast.Name):
+                    # ``items += other`` extends a proven list in place: time
+                    # linear in the right operand, no new sequence (issue #342).
+                    if (current_env.get(stmt.target.id, "unknown") == "list"
+                            and stmt.target.id not in untracked_bound_names
+                            and LocalTypeInference.infer_expr_type(stmt.value, current_env, shadowed_names)
+                            in SEQUENCE_COPY_TYPES
+                            and not _is_static_sequence_literal(stmt.value)):
+                        record_sequence_copy(stmt, "in-place list extension", lineno, allocates=False)
 
                 if in_loop and isinstance(stmt.op, ast.Add):
                     target_name = stmt.target.id if isinstance(stmt.target, ast.Name) else None

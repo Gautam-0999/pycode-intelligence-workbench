@@ -448,6 +448,7 @@ The same resolution applies inside a deferred lambda body (§7, above). A lambda
 3. **Linear Search in Loop**: `x in lst` inside a loop where `lst` is inferred as a list produces $O(n^2)$ time; suggests conversion to a `set` or `dict`.
 4. **String Concatenation in Loop**: `+=` on an immutable string inside a loop produces quadratic reallocation; suggests `str.join()`.
 5. **2D Matrix Allocation**: Nested list comprehensions (e.g. `[[0]*n for _ in range(n)]`) allocate $O(n^2)$ auxiliary space.
+6. **Sequence Copies at Function Scope** (issue #342): a slice, concatenation (`a + b`) or repetition (`a * k`) of a proven built-in `list` or `tuple` copies its elements, so it costs $O(n)$ time and allocates $O(n)$ auxiliary space; `a += b` on a proven list costs $O(n)$ time without a new sequence. Constant-bounded slices (`a[:3]`), all-literal operands (`[1, 2] * 3`) and empty-literal repetition (`[] * n`) stay $O(1)$. The same operations inside a loop are charged per iteration through the loop-copy rule. Copies inside lambdas and comprehensions are left to the deferred-callback and comprehension models, and strings keep their dedicated cost model.
 
 **Receiver-aware string calls.** For a direct call on a statically established built-in
 `str`, the composer models this subset (CPython-style upper bounds, not tight bounds):
