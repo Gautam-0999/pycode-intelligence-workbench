@@ -3,6 +3,7 @@ import weakref
 from functools import partial
 from typing import Collection, Callable, FrozenSet, Iterator, List, Dict, Any, Tuple, Set, Optional
 
+from app.analyzers.container_receivers import DEQUE_CONSTRUCTOR
 from app.analyzers.function_index import (
     IMMEDIATE_KEY_CALLBACK_FUNCTIONS,
     IMMEDIATE_KEY_CALLBACK_METHODS,
@@ -661,6 +662,20 @@ def _copying_call_size(node: ast.Call, shadowed_names: Set[str]) -> str:
     if not node.args:
         return "constant"
     return _classify_iterable_size(node.args[0], shadowed_names)
+
+
+def _deque_size(node: ast.Call, shadowed_names: Set[str]) -> str:
+    """Size class of the deque a proven ``collections.deque(...)`` call builds."""
+    keywords = {keyword.arg: keyword.value for keyword in node.keywords}
+    maxlen = node.args[1] if len(node.args) > 1 else keywords.get("maxlen")
+    if maxlen is not None and _constant_int_value(maxlen) is not None:
+        return "constant"
+    if None in keywords:
+        return "unknown"  # ``**options`` may supply the iterable
+    iterable = node.args[0] if node.args else keywords.get("iterable")
+    if iterable is None:
+        return "constant"
+    return _classify_iterable_size(iterable, shadowed_names)
 
 
 def _is_in_lambda_or_comprehension(target: ast.AST, root: ast.AST) -> bool:
@@ -2635,6 +2650,15 @@ class OperationAnalyzer:
                             and not _is_in_lambda_or_comprehension(child, node)):
                         # A new container as large as its input (issue #341).
                         _record_copy_allocation(report, f"{func_name}()", lineno)
+
+                    proven_call = (container_calls or {}).get(id(child))
+                    if (proven_call == DEQUE_CONSTRUCTOR
+                            and not in_loop
+                            and not isinstance(tree, ast.Lambda)
+                            and _deque_size(child, shadowed_names) != "constant"
+                            and not _is_in_lambda_or_comprehension(child, node)):
+                        # Origin proven by the call graph (issue #341).
+                        _record_copy_allocation(report, "collections.deque()", lineno)
 
                     if (container_calls is not None and isinstance(child.func, ast.Attribute)
                             and func_name in ("copy", "sort", "insert")
