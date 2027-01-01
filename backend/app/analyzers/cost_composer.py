@@ -987,10 +987,6 @@ class CostComposer:
         if op_report.has_linear_search_in_loop or op_report.has_slice_in_loop or op_report.has_copy_in_loop or op_report.has_quadratic_insert:
             builtin_class = ComplexityClass.dominant_of(builtin_class, ComplexityClass.linear())
 
-        if op_report.has_sequence_copy:
-            builtin_class = ComplexityClass.dominant_of(builtin_class, ComplexityClass.linear())
-            cost.detected_patterns.append("Sequence slice, concatenation or repetition (O(n))")
-
         if op_report.space_complexity_from_allocations in ("O(n)", "O(n²)"):
             alloc_time = ComplexityClass.from_big_o(op_report.space_complexity_from_allocations)
             cost.detected_patterns.append(f"Array allocation ({alloc_time.big_o})")
