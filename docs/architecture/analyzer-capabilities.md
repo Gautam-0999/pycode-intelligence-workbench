@@ -1,6 +1,6 @@
 # Analyzer Capabilities and Supported Python Patterns
 
-**Canonical repository baseline:** `main`, commit `b60f2328a74702fdfa0ed73e0682b3e81cb8c95a`.
+**Historical implementation snapshot:** `main`, commit `b60f2328a74702fdfa0ed73e0682b3e81cb8c95a`.
 
 ---
 
