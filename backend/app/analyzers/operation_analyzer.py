@@ -3,6 +3,7 @@ import weakref
 from functools import partial
 from typing import Collection, Callable, FrozenSet, Iterator, List, Dict, Any, Tuple, Set, Optional
 
+from app.analyzers.container_receivers import DEQUE_CONSTRUCTOR
 from app.analyzers.function_index import (
     IMMEDIATE_KEY_CALLBACK_FUNCTIONS,
     IMMEDIATE_KEY_CALLBACK_METHODS,
@@ -645,6 +646,73 @@ def _classify_materializing_call_size(node: ast.Call, shadowed_names: Set[str]) 
         return "constant"
 
     return pos_size
+
+
+# Built-in calls that build a new container from their argument (issue #341).
+COPYING_BUILTIN_CALLS: FrozenSet[str] = frozenset({
+    "list", "tuple", "set", "frozenset", "dict", "sorted",
+})
+
+
+def _copying_call_size(node: ast.Call, shadowed_names: Set[str]) -> str:
+    """Size class of the container a copying built-in call creates (issue #341)."""
+    fname = node.func.id if isinstance(node.func, ast.Name) else ""
+    if fname in MATERIALIZING_COLLECTION_CONSTRUCTORS:
+        return _classify_materializing_call_size(node, shadowed_names)
+    if not node.args:
+        return "constant"
+    return _classify_iterable_size(node.args[0], shadowed_names)
+
+
+def _deque_size(node: ast.Call, shadowed_names: Set[str]) -> str:
+    """Size class of the deque a proven ``collections.deque(...)`` call builds."""
+    keywords = {keyword.arg: keyword.value for keyword in node.keywords}
+    maxlen = node.args[1] if len(node.args) > 1 else keywords.get("maxlen")
+    if maxlen is not None and _constant_int_value(maxlen) is not None:
+        return "constant"
+    if None in keywords:
+        return "unknown"  # ``**options`` may supply the iterable
+    iterable = node.args[0] if node.args else keywords.get("iterable")
+    if iterable is None:
+        return "constant"
+    return _classify_iterable_size(iterable, shadowed_names)
+
+
+def _is_in_lambda_or_comprehension(target: ast.AST, root: ast.AST) -> bool:
+    """True when ``target`` is inside a lambda or comprehension under ``root``."""
+    nested = (ast.Lambda, ast.GeneratorExp, ast.ListComp, ast.SetComp, ast.DictComp)
+    for outer in ast.walk(root):
+        if outer is not target and isinstance(outer, nested):
+            if any(inner is target for inner in ast.walk(outer)):
+                return True
+    return False
+
+
+def _record_copy_allocation(report: "OperationReport", what: str, lineno: int) -> None:
+    """A copy of an input-sized container: O(n) auxiliary space (issue #341)."""
+    report.detected_allocations.append({
+        "type": "Container Copy",
+        "complexity": "O(n)",
+        "line": lineno,
+        "snippet": what,
+    })
+    if report.space_complexity_from_allocations != "O(n²)":
+        report.space_complexity_from_allocations = "O(n)"
+    report.space_reasoning.append(
+        f"'{what}' builds a new container as large as its input, "
+        "requiring O(n) auxiliary space."
+    )
+
+
+def _is_identity_copy(node: ast.Call, env_map: Dict[str, str]) -> bool:
+    """``tuple(t)`` or ``frozenset(f)`` on the same type returns its argument."""
+    if not isinstance(node.func, ast.Name):
+        return False
+    if node.func.id not in ("tuple", "frozenset"):
+        return False
+    if len(node.args) != 1 or node.keywords:
+        return False
+    return LocalTypeInference.infer_expr_type(node.args[0], env_map) == node.func.id
 
 
 def _classify_iterable_size(node: ast.AST, shadowed_names: Set[str]) -> str:
@@ -2572,6 +2640,26 @@ class OperationAnalyzer:
                     elif isinstance(child.func, ast.Attribute):
                         func_name = child.func.attr
 
+                    if (isinstance(child.func, ast.Name)
+                            and func_name in COPYING_BUILTIN_CALLS
+                            and func_name not in shadowed_names
+                            and not in_loop
+                            and not isinstance(tree, ast.Lambda)
+                            and _copying_call_size(child, shadowed_names) != "constant"
+                            and not _is_identity_copy(child, env_map)
+                            and not _is_in_lambda_or_comprehension(child, node)):
+                        # A new container as large as its input (issue #341).
+                        _record_copy_allocation(report, f"{func_name}()", lineno)
+
+                    proven_call = (container_calls or {}).get(id(child))
+                    if (proven_call == DEQUE_CONSTRUCTOR
+                            and not in_loop
+                            and not isinstance(tree, ast.Lambda)
+                            and _deque_size(child, shadowed_names) != "constant"
+                            and not _is_in_lambda_or_comprehension(child, node)):
+                        # Origin proven by the call graph (issue #341).
+                        _record_copy_allocation(report, "collections.deque()", lineno)
+
                     if (container_calls is not None and isinstance(child.func, ast.Attribute)
                             and func_name in ("copy", "sort", "insert")
                             and id(child) not in container_calls):
@@ -2646,6 +2734,11 @@ class OperationAnalyzer:
                                 "loop_depth": loop_depth,
                                 "basis": f"Receiver established as a built-in {kind}; copy() traverses its elements.",
                             })
+                            nested = _is_in_lambda_or_comprehension(child, node)
+                            if not (in_loop or nested or isinstance(tree, ast.Lambda)):
+                                # The copy is as large as the receiver (issue #341).
+                                what = f"{kind}.copy()"
+                                _record_copy_allocation(report, what, lineno)
 
                     elif (
                         (isinstance(child.func, ast.Name) and func_name == "sorted" and func_name not in shadowed_names)

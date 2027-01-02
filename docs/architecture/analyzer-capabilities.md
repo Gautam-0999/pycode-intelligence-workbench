@@ -527,6 +527,8 @@ contribute to the existing peak live-heap estimate.
 
 ---
 
+**Space of built-in copies (issue #341).** At function scope, `list(x)`, `tuple(x)`, `set(x)`, `frozenset(x)`, `dict(x)`, `sorted(x)` and `.copy()` on a proven built-in list, dict or set record an $O(n)$ "Container Copy" allocation, unless the input is provably constant-sized (`list((1, 2))`, `list(range(3))`). `tuple(t)` on a proven tuple is not a copy. `deque(x)` is counted the same way when the call graph proves that the name comes from `collections` (including aliases); a literal `maxlen` keeps it $O(1)$. Lazy results (`zip`, `reversed`, `enumerate`, `range`, dict views) stay $O(1)$ until something materialises them. Copies inside lambdas and comprehensions are left to the rules that already handle those, and a larger allocation such as a 2D matrix still wins.
+
 ### 7.3 Built-in list sorting costs
 
 For a receiver proven to be a built-in list, `list.sort()` is modelled with
