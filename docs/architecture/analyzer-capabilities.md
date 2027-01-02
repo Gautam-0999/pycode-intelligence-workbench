@@ -1,6 +1,6 @@
 # Analyzer Capabilities and Supported Python Patterns
 
-**Canonical repository baseline:** `main`, commit `b60f2328a74702fdfa0ed73e0682b3e81cb8c95a`.
+**Historical implementation snapshot:** `main`, commit `b60f2328a74702fdfa0ed73e0682b3e81cb8c95a`.
 
 ---
 
@@ -737,6 +737,10 @@ operands remain conservatively summarized with `PARTIAL` status. Static edges re
 structural reachability, not runtime truth values.
 
 **Exception-group CFG semantics.** `try`/`except*` blocks use explicit `except_group_match` dispatch, `except_group_residual` blocks, and an `except_group_continuation` block after the handlers. Static `ExceptionGroup`/`BaseExceptionGroup` literals are split by the compatible handler types in clause order; matched subgroups dispatch to their handlers, unmatched subgroups propagate to the residual path (through outer handlers or `finally` cleanup, otherwise to exit), and successful handlers continue after all clauses. Exceptions raised inside an `except*` handler are captured into a deferred final outcome that combines with unmatched residual subgroups after all sibling clauses run, then propagates to outer handlers or exit. Handler types that name an exception-group wrapper class are invalid for `except*`, are not treated as subgroup matches, and mark the CFG `PARTIAL` with a limitation. Nested groups are matched recursively. Unknown raised exceptions, unresolved group members, and unresolved handler types keep conservative candidate edges to every handler plus a candidate residual path, and mark the CFG `PARTIAL` with a limitation. Ordinary `try`/`except` dispatch is unchanged. No user exception class is constructed or executed.
+
+**Local group evidence.** A function can assign a group to a local name and later use it in `raise group` or as a nested member. The assignment (optionally annotated) must precede the use in the same or an enclosing statement body. The resolver requires one binding and one read, counting closure references too. It follows group constructors with a literal string message and a nonempty list or tuple of exception instances. Literal sequences support starred expansion and same-kind concatenation in source order. A single-use local tuple literal can supply members. For example, `members = (ValueError(), KeyError())` followed by `group = ExceptionGroup("g", [*members, TypeError()])` and `raise group` uses the same ordered splitting and residual handling as the inline list.
+
+Reassignment, aliases, mutation, local lists, unknown returns, dynamic expansion and unsupported transformations keep candidate handler and residual edges with `PARTIAL` status. Even one unresolved member prevents precise splitting. Analysis inspects syntax and trusted type identities only. It never runs constructors or calls user-defined splitting methods.
 
 **Generator suspension CFG semantics.** Each modeled `yield` adds a `yield_suspension` block with `yield_suspend` and `yield_resume` edges. The rules below were verified against `backend/app/analyzers/cfg_builder.py` at commit `a3a442f` with `backend/tests/test_cfg_generators.py`.
 
